@@ -27,6 +27,7 @@ import logging
 import math
 import os
 import shutil
+import sys
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -89,6 +90,16 @@ def _broken_symlink(path: Path) -> Path | None:
     )
 
 
+def _unmounted_volume(path: Path) -> Path | None:
+    if sys.platform != "darwin":
+        return None
+    parts = path.resolve().parts
+    if len(parts) < 3 or parts[0] != "/" or parts[1].lower() != "volumes":
+        return None
+    volume = Path(*parts[:3])
+    return None if os.path.ismount(volume) else volume
+
+
 def resolve_model_dir(path: str | Path) -> Path:
     """Resolve a model directory, or keep its path if a symlink on it is broken."""
     path = Path(path).expanduser().absolute()
@@ -101,6 +112,8 @@ def create_model_dir(path: Path) -> bool:
         return False
     if link := _broken_symlink(path):
         raise FileNotFoundError(errno.ENOENT, "Broken symlink", str(link))
+    if volume := _unmounted_volume(path):
+        raise FileNotFoundError(errno.ENOENT, "Volume is not mounted", str(volume))
     path.mkdir(parents=True, exist_ok=True)
     return True
 
@@ -1837,6 +1850,10 @@ class GlobalSettings:
         # dir is unavailable. Writing to another disk could fill it unnoticed.
         cache_dir = self.cache.get_ssd_cache_dir(self.base_path)
         try:
+            if volume := _unmounted_volume(cache_dir):
+                raise FileNotFoundError(
+                    errno.ENOENT, "Volume is not mounted", str(volume)
+                )
             cache_dir.mkdir(parents=True, exist_ok=True)
         except OSError as e:
             if cache_dir == self.base_path / "cache":

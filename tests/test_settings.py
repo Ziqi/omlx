@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from argparse import Namespace
 from pathlib import Path
@@ -32,6 +33,7 @@ from omlx.settings import (
     TLSSettings,
     UsageSettings,
     burst_decode_env,
+    create_model_dir,
     get_settings,
     get_ssd_capacity,
     get_system_memory,
@@ -1711,6 +1713,88 @@ class TestGlobalSettings:
         assert config.paged_ssd_cache_dir == str((tmp_path / "other").resolve())
         assert config.paged_ssd_cache_max_size == 180 * 1024**3
         assert config.paged_ssd_cache_auto_size is False
+
+    def test_ensure_directories_rejects_unmounted_macos_volume_cache_dir(
+        self, tmp_path, monkeypatch
+    ):
+        """An unmounted /Volumes/<vol> cache dir turns SSD cache off even if mkdir would succeed."""
+        monkeypatch.setattr(sys, "platform", "darwin")
+        real_ismount = os.path.ismount
+        mounted: set[Path] = set()
+
+        def fake_ismount(p):
+            path = Path(p)
+            if path.name.lower() == "nonexistentdrive":
+                return path in mounted
+            return real_ismount(p)
+
+        monkeypatch.setattr(os.path, "ismount", fake_ismount)
+
+        real_mkdir = Path.mkdir
+        volume_mkdirs: list[Path] = []
+
+        def fake_mkdir(self, *args, **kwargs):
+            if (
+                len(self.parts) >= 3
+                and self.parts[1].lower() == "volumes"
+                and self.parts[2].lower() == "nonexistentdrive"
+            ):
+                volume_mkdirs.append(self)
+                return
+            real_mkdir(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "mkdir", fake_mkdir)
+
+        for raw in (
+            "/Volumes/NonExistentDrive/cache",
+            "/volumes/NonExistentDrive/cache",
+        ):
+            settings = GlobalSettings(base_path=tmp_path / "omlx")
+            settings.cache.ssd_cache_dir = raw
+            settings.ensure_directories()
+
+            assert volume_mkdirs == []
+            assert not (tmp_path / "omlx" / "cache").exists()
+            assert settings.cache.is_ssd_cache_dir_unavailable()
+            assert settings.to_scheduler_config().paged_ssd_cache_dir is None
+
+        mounted.add(Path("/Volumes/NonExistentDrive"))
+        mounted_settings = GlobalSettings(base_path=tmp_path / "omlx_mounted")
+        mounted_settings.cache.ssd_cache_dir = "/Volumes/NonExistentDrive/cache"
+        mounted_settings.ensure_directories()
+
+        assert volume_mkdirs == [Path("/Volumes/NonExistentDrive/cache")]
+        assert not mounted_settings.cache.is_ssd_cache_dir_unavailable()
+        assert mounted_settings.to_scheduler_config().paged_ssd_cache_dir == (
+            "/Volumes/NonExistentDrive/cache"
+        )
+
+        # Symlinked boot volume (e.g. /Volumes/Macintosh HD -> /) resolves outside /Volumes.
+        boot_link = Path("/Volumes/Macintosh HD")
+        if boot_link.is_symlink():
+            boot_cache = boot_link / tmp_path.resolve().relative_to("/") / "boot_cache"
+            boot_settings = GlobalSettings(base_path=tmp_path / "omlx_boot")
+            boot_settings.cache.ssd_cache_dir = str(boot_cache)
+            boot_settings.ensure_directories()
+
+            assert (tmp_path / "boot_cache").is_dir()
+            assert not boot_settings.cache.is_ssd_cache_dir_unavailable()
+
+    def test_create_model_dir_rejects_unmounted_macos_volume(self, monkeypatch):
+        """create_model_dir must not create subdirectories under an unmounted /Volumes/<vol>."""
+        monkeypatch.setattr(sys, "platform", "darwin")
+        monkeypatch.setattr(os.path, "ismount", lambda _: False)
+        mkdir_called = False
+
+        def fake_mkdir(self, *args, **kwargs):
+            nonlocal mkdir_called
+            mkdir_called = True
+
+        monkeypatch.setattr(Path, "mkdir", fake_mkdir)
+
+        with pytest.raises(FileNotFoundError, match="Volume is not mounted"):
+            create_model_dir(Path("/Volumes/NonExistentDrive/Models"))
+        assert not mkdir_called
 
     def test_ensure_directories_keeps_unavailable_model_dir(
         self, tmp_path, monkeypatch
